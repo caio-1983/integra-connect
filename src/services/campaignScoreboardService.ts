@@ -290,11 +290,37 @@ export async function fetchTeamMembers(): Promise<TeamMemberRef[]> {
  * with several grants, no grants yet) the member who sends the most app
  * replies on it in the last 90 days.
  */
-async function fetchInstanceOwners(members: TeamMemberRef[]): Promise<Map<string, TeamMemberRef>> {
+const OWNERS_TTL_MS = 10 * 60_000;
+let ownersCache: { key: string; at: number; promise: Promise<Map<string, TeamMemberRef>> } | null = null;
+
+/** Same answer for 10 minutes: it reads ~90 days of replies and barely moves. */
+function fetchInstanceOwners(members: TeamMemberRef[]): Promise<Map<string, TeamMemberRef>> {
+  const key = members.map((m) => `${m.id}:${m.userId}:${m.hidden}`).sort().join('|');
+  if (ownersCache && ownersCache.key === key && Date.now() - ownersCache.at < OWNERS_TTL_MS) return ownersCache.promise;
+  const promise = loadInstanceOwners(members);
+  ownersCache = { key, at: Date.now(), promise };
+  promise.catch(() => { if (ownersCache?.promise === promise) ownersCache = null; });
+  return promise;
+}
+
+async function loadInstanceOwners(members: TeamMemberRef[]): Promise<Map<string, TeamMemberRef>> {
   const byUser = new Map(members.filter((m) => m.userId && !m.hidden).map((m) => [m.userId as string, m]));
   const owners = new Map<string, TeamMemberRef>();
 
-  const { data: grants } = await supabase.from('whatsapp_instance_access').select('instance_name, user_id');
+  const since = new Date(Date.now() - 90 * 86_400_000).toISOString();
+  const repliesQuery = () => supabase
+    .from('messages')
+    .select('sent_by, conversation:conversations(metadata)', { count: 'exact' })
+    .not('sent_by', 'is', null)
+    .gte('sent_at', since)
+    .order('id', { ascending: true });
+
+  // Grants and the first page together; the remaining pages in parallel.
+  const [{ data: grants }, first] = await Promise.all([
+    supabase.from('whatsapp_instance_access').select('instance_name, user_id'),
+    repliesQuery().range(0, PAGE - 1),
+  ]);
+
   const grantedTo = new Map<string, TeamMemberRef[]>();
   for (const g of grants ?? []) {
     const m = byUser.get(g.user_id);
@@ -303,24 +329,25 @@ async function fetchInstanceOwners(members: TeamMemberRef[]): Promise<Map<string
   }
   for (const [instance, list] of grantedTo) if (list.length === 1) owners.set(instance, list[0]);
 
-  const since = new Date(Date.now() - 90 * 86_400_000).toISOString();
+  type ReplyRow = { sent_by: string; conversation: { metadata: { instance?: string } | null } | null };
+  const pages: ReplyRow[][] = [];
+  if (!first.error) {
+    pages.push((first.data ?? []) as unknown as ReplyRow[]);
+    const total = first.count ?? 0;
+    const rest = await Promise.all(
+      Array.from({ length: Math.max(0, Math.ceil(total / PAGE) - 1) }, (_, i) =>
+        repliesQuery().range((i + 1) * PAGE, (i + 2) * PAGE - 1)),
+    );
+    for (const r of rest) if (!r.error) pages.push((r.data ?? []) as unknown as ReplyRow[]);
+  }
+
   const tally = new Map<string, Map<string, number>>();
-  for (let offset = 0; ; offset += PAGE) {
-    const { data, error } = await supabase
-      .from('messages')
-      .select('sent_by, conversation:conversations(metadata)')
-      .not('sent_by', 'is', null)
-      .gte('sent_at', since)
-      .range(offset, offset + PAGE - 1);
-    if (error) break;
-    for (const row of (data ?? []) as unknown as Array<{ sent_by: string; conversation: { metadata: { instance?: string } | null } | null }>) {
-      const instance = row.conversation?.metadata?.instance;
-      if (!instance || owners.has(instance) || !byUser.has(row.sent_by)) continue;
-      const t = tally.get(instance) ?? new Map<string, number>();
-      tally.set(instance, t);
-      t.set(row.sent_by, (t.get(row.sent_by) ?? 0) + 1);
-    }
-    if (!data || data.length < PAGE) break;
+  for (const row of pages.flat()) {
+    const instance = row.conversation?.metadata?.instance;
+    if (!instance || owners.has(instance) || !byUser.has(row.sent_by)) continue;
+    const t = tally.get(instance) ?? new Map<string, number>();
+    tally.set(instance, t);
+    t.set(row.sent_by, (t.get(row.sent_by) ?? 0) + 1);
   }
   for (const [instance, t] of tally) {
     if (owners.has(instance)) continue;
@@ -341,26 +368,27 @@ export async function fetchAttendants(
   members: TeamMemberRef[],
 ): Promise<Map<string, Attendant[]>> {
   const byUser = new Map(members.filter((m) => m.userId).map((m) => [m.userId as string, m]));
-  const owners = await fetchInstanceOwners(members);
+  // Owners (the slow part) load while conversations and replies come in.
+  const ownersPromise = fetchInstanceOwners(members);
   const contactByConversation = new Map<string, string>();
   const instanceByConversation = new Map<string, string>();
-  for (let i = 0; i < contactIds.length; i += IN_CHUNK) {
+  const conversationPages = await Promise.all(chunks(contactIds).map(async (chunk) => {
     const { data, error } = await supabase
       .from('conversations')
       .select('id, contact_id, metadata')
-      .in('contact_id', contactIds.slice(i, i + IN_CHUNK));
+      .in('contact_id', chunk);
     if (error) throw error;
-    for (const c of data ?? []) {
-      if (c.contact_id) contactByConversation.set(c.id, c.contact_id);
-      const instance = (c.metadata as { instance?: string } | null)?.instance;
-      if (instance) instanceByConversation.set(c.id, instance);
-    }
+    return data ?? [];
+  }));
+  for (const c of conversationPages.flat()) {
+    if (c.contact_id) contactByConversation.set(c.id, c.contact_id);
+    const instance = (c.metadata as { instance?: string } | null)?.instance;
+    if (instance) instanceByConversation.set(c.id, instance);
   }
 
-  const acc = new Map<string, Map<string, Attendant>>();
-  const conversationIds = [...contactByConversation.keys()];
-  for (let i = 0; i < conversationIds.length; i += IN_CHUNK) {
-    const chunk = conversationIds.slice(i, i + IN_CHUNK);
+  type ReplyRow = { conversation_id: string; sent_by: string | null; sent_at: string };
+  const replyPages = await Promise.all(chunks([...contactByConversation.keys()]).map(async (chunk) => {
+    const rows: ReplyRow[] = [];
     for (let offset = 0; ; offset += PAGE) {
       const { data, error } = await supabase
         .from('messages')
@@ -368,36 +396,42 @@ export async function fetchAttendants(
         .in('conversation_id', chunk)
         .eq('from_type', 'human')
         .order('sent_at', { ascending: true })
+        .order('id', { ascending: true })
         .range(offset, offset + PAGE - 1);
       if (error) throw error;
-      for (const m of data ?? []) {
-        const contactId = contactByConversation.get(m.conversation_id);
-        if (!contactId) continue;
-        const fromPhone = !m.sent_by;
-        const instance = instanceByConversation.get(m.conversation_id);
-        const member = m.sent_by ? byUser.get(m.sent_by) : instance ? owners.get(instance) : undefined;
-        if (member?.hidden) continue;
-        const key = member?.id ?? (m.sent_by ? `user:${m.sent_by}` : 'phone');
-        const perContact = acc.get(contactId) ?? new Map<string, Attendant>();
-        acc.set(contactId, perContact);
-        const entry = perContact.get(key);
-        if (entry) {
-          entry.messages += 1;
-          if (fromPhone) entry.phoneMessages += 1;
-          if (m.sent_at < entry.firstAt) entry.firstAt = m.sent_at;
-          if (m.sent_at > entry.lastAt) entry.lastAt = m.sent_at;
-        } else {
-          perContact.set(key, {
-            memberId: member?.id ?? null,
-            name: member?.name ?? (m.sent_by ? 'Ex-integrante' : 'Pelo celular'),
-            messages: 1,
-            phoneMessages: fromPhone ? 1 : 0,
-            firstAt: m.sent_at,
-            lastAt: m.sent_at,
-          });
-        }
-      }
+      rows.push(...(data ?? []));
       if (!data || data.length < PAGE) break;
+    }
+    return rows;
+  }));
+  const owners = await ownersPromise;
+
+  const acc = new Map<string, Map<string, Attendant>>();
+  for (const m of replyPages.flat()) {
+    const contactId = contactByConversation.get(m.conversation_id);
+    if (!contactId) continue;
+    const fromPhone = !m.sent_by;
+    const instance = instanceByConversation.get(m.conversation_id);
+    const member = m.sent_by ? byUser.get(m.sent_by) : instance ? owners.get(instance) : undefined;
+    if (member?.hidden) continue;
+    const key = member?.id ?? (m.sent_by ? `user:${m.sent_by}` : 'phone');
+    const perContact = acc.get(contactId) ?? new Map<string, Attendant>();
+    acc.set(contactId, perContact);
+    const entry = perContact.get(key);
+    if (entry) {
+      entry.messages += 1;
+      if (fromPhone) entry.phoneMessages += 1;
+      if (m.sent_at < entry.firstAt) entry.firstAt = m.sent_at;
+      if (m.sent_at > entry.lastAt) entry.lastAt = m.sent_at;
+    } else {
+      perContact.set(key, {
+        memberId: member?.id ?? null,
+        name: member?.name ?? (m.sent_by ? 'Ex-integrante' : 'Pelo celular'),
+        messages: 1,
+        phoneMessages: fromPhone ? 1 : 0,
+        firstAt: m.sent_at,
+        lastAt: m.sent_at,
+      });
     }
   }
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Loader2 } from 'lucide-react';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
@@ -47,9 +47,11 @@ export const CampaignWonDetails: React.FC<Props> = ({ open, onOpenChange, campai
   const [attendants, setAttendants] = useState<Map<string, Attendant[]>>(new Map());
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
+  // Reopening the same campaign shows what was already loaded.
+  const loadedFor = useRef<CampaignLead[] | null>(null);
 
   useEffect(() => {
-    if (!open || won.length === 0) return;
+    if (!open || won.length === 0 || loadedFor.current === leads) return;
     let cancelled = false;
     setLoading(true);
     setFailed(false);
@@ -61,6 +63,7 @@ export const CampaignWonDetails: React.FC<Props> = ({ open, onOpenChange, campai
         if (cancelled) return;
         setMembers(m);
         setAttendants(a);
+        loadedFor.current = leads;
       } catch (error) {
         console.error('[campaigns] Error loading won details:', error);
         if (!cancelled) setFailed(true);
@@ -69,6 +72,7 @@ export const CampaignWonDetails: React.FC<Props> = ({ open, onOpenChange, campai
       }
     })();
     return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, won]);
 
   const memberById = useMemo(() => new Map(members.map((m) => [m.id, m])), [members]);
