@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ChevronDown, Megaphone, Search } from 'lucide-react';
 import { Button } from '@/components/Button';
@@ -22,6 +22,8 @@ import { CampaignWonDetails } from '@/components/campaigns/CampaignWonDetails';
 
 type Verdict = 'good' | 'early' | 'bad';
 type StatusFilter = 'all' | 'active' | 'paused';
+/** contacts: who called in the period (cohort). sales: sales closed in the period, whenever the lead called. */
+export type ScoreboardMode = 'contacts' | 'sales';
 
 /** Below this many leads, or while most are still being negotiated, a close
  *  rate says nothing yet. */
@@ -85,6 +87,29 @@ const closeRatio = (won: number, total: number) => `1 em ${Math.round(total / wo
 function groupKey(lead: CampaignLead): string | null {
   if (lead.ad) return lead.ad.name ? `ad:${lead.ad.name}` : `adid:${lead.ad.id}`;
   return lead.campaignId ? `origin:${lead.campaignId}` : null;
+}
+
+function newGroup(lead: CampaignLead, key: string): ScoreGroup {
+  const ad = lead.ad;
+  return {
+    key,
+    kind: ad ? 'ad' : 'origin',
+    name: ad ? (ad.name ? readableAdName(ad.name) : 'Anúncio sem nome') : lead.campaignName ?? 'Origem sem nome',
+    raw: ad ? ad.name ?? 'A Meta não liberou a consulta deste anúncio' : null,
+    code: ad?.name ? adCode(ad.name) : null,
+    status: ad?.status ?? null,
+    createdAt: ad?.createdAt ?? null,
+    adIds: new Set(),
+    leads: [],
+    won: 0, open: 0, lost: 0, revenue: 0, verdict: 'early',
+  };
+}
+
+function addAd(g: ScoreGroup, lead: CampaignLead) {
+  if (!lead.ad) return;
+  g.adIds.add(lead.ad.id);
+  g.status = liveliestStatus(g.status, lead.ad.status);
+  if (lead.ad.createdAt && (!g.createdAt || lead.ad.createdAt < g.createdAt)) g.createdAt = lead.ad.createdAt;
 }
 
 /** "Perfil de LED (ad08)" — the code tells apart ads with the same theme. */
@@ -151,6 +176,9 @@ export interface ScoreboardViewProps {
   periodText: string;
   /** All-time view: the cohort and the sales-date counts are the same set. */
   allTime: boolean;
+  /** Which reading of the period; ignored over all time. */
+  mode: ScoreboardMode;
+  onModeChange: (mode: ScoreboardMode) => void;
   /** The period picker, drawn next to the title. */
   periodControl: React.ReactNode;
   status: 'loading' | 'failed' | 'ready';
@@ -158,22 +186,15 @@ export interface ScoreboardViewProps {
 }
 
 export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
-  leads, wins, lossLabels, period, periodText, allTime, periodControl, status, onRetry,
+  leads, wins, lossLabels, period, periodText, allTime, mode: view, onModeChange, periodControl, status, onRetry,
 }) => {
   const [openKey, setOpenKey] = useState<string | null>(null);
   const [showAllPeople, setShowAllPeople] = useState(false);
   const [detailsFor, setDetailsFor] = useState<ScoreGroup | null>(null);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [search, setSearch] = useState('');
-
-  const winsByGroup = useMemo(() => {
-    const map = new Map<string, CampaignLead[]>();
-    for (const w of wins) {
-      const key = groupKey(w);
-      if (key) map.set(key, [...(map.get(key) ?? []), w]);
-    }
-    return map;
-  }, [wins]);
+  // Over all time both readings are the same set: no switch.
+  const salesView = !allTime && view === 'sales';
 
   const groups = useMemo<ScoreGroup[]>(() => {
     const byKey = new Map<string, ScoreGroup>();
@@ -182,26 +203,10 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
       if (!key) continue;
       let g = byKey.get(key);
       if (!g) {
-        const ad = lead.ad;
-        g = {
-          key,
-          kind: ad ? 'ad' : 'origin',
-          name: ad ? (ad.name ? readableAdName(ad.name) : 'Anúncio sem nome') : lead.campaignName ?? 'Origem sem nome',
-          raw: ad ? ad.name ?? 'A Meta não liberou a consulta deste anúncio' : null,
-          code: ad?.name ? adCode(ad.name) : null,
-          status: ad?.status ?? null,
-          createdAt: ad?.createdAt ?? null,
-          adIds: new Set(),
-          leads: [],
-          won: 0, open: 0, lost: 0, revenue: 0, verdict: 'early',
-        };
+        g = newGroup(lead, key);
         byKey.set(key, g);
       }
-      if (lead.ad) {
-        g.adIds.add(lead.ad.id);
-        g.status = liveliestStatus(g.status, lead.ad.status);
-        if (lead.ad.createdAt && (!g.createdAt || lead.ad.createdAt < g.createdAt)) g.createdAt = lead.ad.createdAt;
-      }
+      addAd(g, lead);
       g.leads.push(lead);
       g[lead.outcome] += 1;
       if (lead.outcome === 'won') g.revenue += lead.value;
@@ -211,19 +216,47 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
     return all;
   }, [leads]);
 
+  // Sales closed in the period, grouped like the scoreboard. Here `leads` are
+  // the sales and `won`/`revenue` count them; `open`/`lost` stay 0.
+  const saleGroups = useMemo<ScoreGroup[]>(() => {
+    const byKey = new Map<string, ScoreGroup>();
+    for (const w of wins) {
+      const key = groupKey(w);
+      if (!key) continue;
+      let g = byKey.get(key);
+      if (!g) {
+        g = newGroup(w, key);
+        byKey.set(key, g);
+      }
+      addAd(g, w);
+      g.leads.push(w);
+      g.won += 1;
+      g.revenue += w.value;
+    }
+    return [...byKey.values()];
+  }, [wins]);
+
+  /** First reached us before the period. An unknown first-contact date
+   *  (rare: no attribution row and no deal date) counts as "not before", so
+   *  "Chamou antes" never claims more than it knows. */
+  const calledBefore = useCallback(
+    (l: CampaignLead) => !!l.firstCalledAt && new Date(l.firstCalledAt) < period.from,
+    [period],
+  );
+
   const counts = useMemo(() => {
-    const ads = groups.filter((g) => g.kind === 'ad');
+    const ads = (salesView ? saleGroups : groups).filter((g) => g.kind === 'ad');
     return {
-      all: groups.length,
+      all: (salesView ? saleGroups : groups).length,
       active: ads.filter((g) => g.status === 'ACTIVE').length,
       paused: ads.filter((g) => g.status !== 'ACTIVE').length,
     };
-  }, [groups]);
+  }, [groups, saleGroups, salesView]);
 
   // Three readings, each in the order its question needs.
   const sections = useMemo(() => {
     const term = search.trim().toLowerCase();
-    const shown = groups.filter((g) => {
+    const shown = (salesView ? saleGroups : groups).filter((g) => {
       if (statusFilter === 'active' && (g.kind !== 'ad' || g.status !== 'ACTIVE')) return false;
       if (statusFilter === 'paused' && (g.kind !== 'ad' || g.status === 'ACTIVE')) return false;
       if (!term) return true;
@@ -231,6 +264,22 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
     });
     const byMoney = (a: ScoreGroup, b: ScoreGroup) => b.revenue - a.revenue || b.won - a.won || b.leads.length - a.leads.length;
     const byPeople = (a: ScoreGroup, b: ScoreGroup) => b.leads.length - a.leads.length;
+    if (salesView) {
+      return [
+        {
+          id: 'sales-ads',
+          title: 'Anúncios',
+          hint: 'Do que mais vendeu para o que menos vendeu.',
+          items: shown.filter((g) => g.kind === 'ad').sort(byMoney),
+        },
+        {
+          id: 'sales-origins',
+          title: 'Sem anúncio',
+          hint: 'Vendas de quem chegou pela frase ou pelo link de uma origem sem anúncio.',
+          items: shown.filter((g) => g.kind === 'origin').sort(byMoney),
+        },
+      ].filter((s) => s.items.length > 0);
+    }
     return [
       {
         id: 'selling',
@@ -251,7 +300,7 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
         items: shown.filter((g) => g.kind === 'origin').sort(byMoney),
       },
     ].filter((s) => s.items.length > 0);
-  }, [groups, statusFilter, search]);
+  }, [groups, saleGroups, salesView, statusFilter, search]);
 
   // Weekly bars: from the first lead (or the period start) to today, at most
   // MAX_WEEKS, the most recent ones. One scale for every row, so a busy ad and
@@ -279,7 +328,27 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
     return { perGroup, max };
   }, [groups, weeks]);
 
+  const salesTotals = useMemo(() => {
+    const before = wins.filter(calledBefore);
+    return {
+      count: wins.length,
+      revenue: wins.reduce((sum, w) => sum + w.value, 0),
+      before: before.length,
+      beforeRevenue: before.reduce((sum, w) => sum + w.value, 0),
+    };
+  }, [wins, calledBefore]);
+
   const summary = useMemo(() => {
+    if (salesView) {
+      if (salesTotals.count === 0) return `Nenhuma venda de anúncio fechada ${periodText}.`;
+      const parts = [
+        `${capitalize(periodText)} ${salesTotals.count === 1 ? 'foi fechada 1 venda' : `foram fechadas ${salesTotals.count} vendas`} de quem chegou por anúncio ou origem, somando ${formatCurrency(salesTotals.revenue)}.`,
+      ];
+      if (salesTotals.before > 0) {
+        parts.push(`${salesTotals.before} ${salesTotals.before === 1 ? 'delas é' : 'delas são'} de quem chamou antes do período (${formatCurrency(salesTotals.beforeRevenue)}).`);
+      }
+      return parts.join(' ');
+    }
     if (groups.length === 0) return '';
     const total = groups.reduce((sum, g) => sum + g.revenue, 0);
     const parts: string[] = [];
@@ -297,7 +366,7 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
       parts.push(`${groupLabel(worst)} recebeu ${worst.leads.length} contatos e fechou ${worst.won === 0 ? 'nenhum negócio' : worst.won === 1 ? 'só 1 negócio' : `${worst.won} negócios`}.`);
     }
     return parts.join(' ');
-  }, [groups, periodText]);
+  }, [groups, periodText, salesView, salesTotals]);
 
   const axisLabels = Array.from({ length: weeks.count }, (_, i) => {
     const step = weeks.count > 8 ? 4 : 2;
@@ -349,14 +418,44 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
           <span className="text-foreground">Não foi possível carregar os contatos dos anúncios.</span>
           <Button variant="outline" size="sm" onClick={onRetry}>Tentar de novo</Button>
         </div>
-      ) : groups.length === 0 ? (
-        <EmptyState
-          icon={Megaphone}
-          title="Ninguém chamou por anúncio neste período"
-          description="Quando alguém clicar num anúncio da Meta e chamar no WhatsApp, o anúncio aparece aqui sozinho, com o resultado da negociação."
-        />
       ) : (
         <>
+          {!allTime && (
+            <div className="inline-flex self-start rounded-lg border border-border bg-card p-1" role="group" aria-label="O que contar no período">
+              {([
+                ['contacts', 'Quem chamou no período'],
+                ['sales', 'Vendas fechadas no período'],
+              ] as const).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  aria-pressed={view === key}
+                  onClick={() => { onModeChange(key); setOpenKey(null); }}
+                  className={`h-8 px-3 rounded-md text-sm transition-colors ${
+                    view === key ? 'bg-primary-subtle text-primary-subtle-foreground font-semibold' : 'text-foreground hover:bg-accent'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+          {(salesView ? saleGroups : groups).length === 0 ? (
+            salesView ? (
+              <EmptyState
+                icon={Megaphone}
+                title="Nenhuma venda de anúncio ou origem fechada neste período"
+                description="Aqui entram as vendas marcadas como Ganho no período, de quem chegou por anúncio ou origem sem anúncio, mesmo que tenha chamado antes."
+              />
+            ) : (
+              <EmptyState
+                icon={Megaphone}
+                title="Ninguém chamou por anúncio neste período"
+                description="Quando alguém clicar num anúncio da Meta e chamar no WhatsApp, o anúncio aparece aqui sozinho, com o resultado da negociação."
+              />
+            )
+          ) : (
+          <>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap gap-2" role="group" aria-label="Filtrar pelo status na Meta">
               {pill('all', 'Todos')}
@@ -376,6 +475,14 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
             </div>
           </div>
 
+          {salesView ? (
+            <SalesBoard
+              sections={sections}
+              periodText={periodText}
+              calledBefore={calledBefore}
+              onDetails={setDetailsFor}
+            />
+          ) : (
           <section aria-label="Placar dos anúncios" className="rounded-xl border border-border bg-card">
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-4 pt-3 pb-3 text-xs text-muted-foreground border-b border-border">
               <span>Cada barra é uma semana de contatos:</span>
@@ -487,8 +594,9 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
                             <span><VerdictText verdict={g.verdict} /></span>
                           </button>
                           {/* Only rows with a sale have someone to reward; the
-                              empty slot keeps the columns aligned. */}
-                          {winsByGroup.has(g.key) ? (
+                              empty slot keeps the columns aligned. Detalhes
+                              lists this row's own sales, so its count matches. */}
+                          {g.won > 0 ? (
                             <Button
                               variant="outline"
                               size="sm"
@@ -522,12 +630,15 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
             <p className="px-6 pt-2 pb-4 text-xs leading-relaxed text-muted-foreground max-w-3xl">
               {allTime
                 ? 'Conta todo mundo que já chamou por anúncio e o que aconteceu com cada pessoa até hoje.'
-                : `Conta quem chamou ${periodText} e o que aconteceu até hoje; Detalhes mostra as vendas fechadas ${periodText}.`}{' '}
+                : `Conta quem chamou ${periodText} e o que aconteceu até hoje. Para ver todas as vendas fechadas ${periodText}, inclusive de quem chamou antes, use "Vendas fechadas no período".`}{' '}
               “Não está rendendo” aparece com {MIN_LEADS} contatos ou mais, a maioria já decidida e menos de 1 venda em cada{' '}
               {Math.round(1 / GOOD_CLOSE_RATE)}. Quem chega sem anúncio entra pelas{' '}
               <Link to="/campanhas/configurar" className="text-primary hover:underline underline-offset-4">origens sem anúncio</Link>.
             </p>
           </section>
+          )}
+          </>
+          )}
         </>
       )}
 
@@ -536,11 +647,93 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
         onOpenChange={(open) => { if (!open) setDetailsFor(null); }}
         campaignName={detailsFor?.name ?? ''}
         periodLabel={periodText}
-        leads={(detailsFor && winsByGroup.get(detailsFor.key)) || []}
+        leads={detailsFor?.leads ?? []}
+        basis={allTime || salesView ? 'closed' : 'cohort'}
       />
     </div>
   );
 };
+
+const SALES_COLS = 'md:grid-cols-[minmax(0,1fr)_6rem_9rem_8.5rem_6.5rem]';
+
+interface SalesBoardProps {
+  sections: { id: string; title: string; hint: string; items: ScoreGroup[] }[];
+  periodText: string;
+  calledBefore: (l: CampaignLead) => boolean;
+  onDetails: (g: ScoreGroup) => void;
+}
+
+/** Sales closed in the period per ad, whenever the person first called. */
+const SalesBoard: React.FC<SalesBoardProps> = ({ sections, periodText, calledBefore, onDetails }) => (
+  <section aria-label="Vendas fechadas por anúncio" className="rounded-xl border border-border bg-card">
+    <div className={`hidden md:grid ${SALES_COLS} gap-4 px-6 pt-3 text-xs text-muted-foreground items-end`}>
+      <span>Anúncio ou origem</span>
+      <span className="text-right">Vendas</span>
+      <span className="text-right">Chamou antes</span>
+      <span className="text-right">Vendido</span>
+      <span><span className="sr-only">Detalhes</span></span>
+    </div>
+    {sections.length === 0 ? (
+      <p className="px-4 py-6 text-sm text-muted-foreground">
+        Nenhum anúncio com esse filtro. Tente outra palavra ou volte para Todos.
+      </p>
+    ) : sections.map((section) => (
+      <div key={section.id} className="px-2 pb-2">
+        <div className="flex flex-wrap items-baseline gap-x-2 px-4 pt-5 pb-2">
+          <h3 className="text-[15px] font-semibold text-foreground">
+            {section.title} <span className="font-normal text-muted-foreground tabular-nums">({section.items.length})</span>
+          </h3>
+          <span className="text-xs text-muted-foreground">{section.hint}</span>
+        </div>
+        <ul className="flex flex-col gap-0.5">
+          {section.items.map((g) => {
+            const before = g.leads.filter(calledBefore).length;
+            return (
+              <li key={g.key} className={`grid grid-cols-3 items-center gap-x-3 gap-y-2 md:gap-4 ${SALES_COLS} rounded-lg px-4 py-3 hover:bg-accent`}>
+                <span className="col-span-3 md:col-span-1 flex flex-col gap-1 min-w-0" title={g.raw ?? undefined}>
+                  <span className="flex items-center gap-1.5 min-w-0">
+                    <span className="text-[15px] font-semibold text-foreground truncate">{g.name}</span>
+                    {g.code && <span className="text-xs text-muted-foreground shrink-0">{g.code}</span>}
+                  </span>
+                  {g.kind === 'ad' ? (
+                    <span className="flex flex-wrap items-center gap-1.5">
+                      <StatusChip status={g.status} />
+                      {g.createdAt && (
+                        <span className="text-xs text-muted-foreground">Criado em {fullDate.format(new Date(g.createdAt))}</span>
+                      )}
+                    </span>
+                  ) : (
+                    <span className="text-xs text-muted-foreground">Origem sem anúncio</span>
+                  )}
+                </span>
+                <span className="md:text-right text-[15px] font-semibold text-foreground tabular-nums">
+                  {g.won} {g.won === 1 ? 'venda' : 'vendas'}
+                </span>
+                <span className="md:text-right text-sm text-muted-foreground tabular-nums" title="Vendas de quem chamou antes do período">
+                  {before > 0 ? `${before} de ${g.won}` : '—'}
+                </span>
+                <span className="md:text-right text-[15px] font-semibold text-foreground tabular-nums">{formatCurrency(g.revenue)}</span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="col-span-3 md:col-span-1 justify-self-start md:justify-self-end md:w-24"
+                  onClick={() => onDetails(g)}
+                  aria-label={`Quem fechou em ${g.name}`}
+                >
+                  Detalhes
+                </Button>
+              </li>
+            );
+          })}
+        </ul>
+      </div>
+    ))}
+    <p className="px-6 pt-2 pb-4 text-xs leading-relaxed text-muted-foreground max-w-3xl">
+      Conta toda venda marcada como Ganho {periodText}, pela data em que fechou, mesmo de quem chamou antes do período.
+      “Chamou antes” mostra quantas dessas vendas são de pessoas cujo primeiro contato foi antes do período.
+    </p>
+  </section>
+);
 
 interface GroupDetailsProps {
   group: ScoreGroup;

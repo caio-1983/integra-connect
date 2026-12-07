@@ -27,6 +27,9 @@ export interface CampaignLead {
   contactName: string;
   phone: string | null;
   createdAt: string;
+  /** When the person first reached us (first-touch attribution), which a
+   *  repeat-purchase deal's createdAt does not tell. Null when unknown. */
+  firstCalledAt: string | null;
   value: number;
   outcome: LeadOutcome;
   lostReasonCode: string | null;
@@ -108,6 +111,7 @@ interface ResolvedOrigin {
   campaignName: string | null;
   adName: string | null;
   ad: LeadAd | null;
+  firstSeenAt: string | null;
 }
 
 async function fetchOrigins(contactIds: string[]): Promise<Map<string, ResolvedOrigin>> {
@@ -115,7 +119,7 @@ async function fetchOrigins(contactIds: string[]): Promise<Map<string, ResolvedO
   const pages = await Promise.all(chunks(contactIds).map(async (ids) => {
     const { data, error } = await supabase
       .from('lead_attribution_resolved')
-      .select('contact_id, campaign_id, campaign_name, catalog_ad_name, catalog_ad_status, catalog_ad_created_at, source_raw')
+      .select('contact_id, campaign_id, campaign_name, catalog_ad_name, catalog_ad_status, catalog_ad_created_at, source_raw, first_seen_at')
       .in('contact_id', ids);
     if (error) throw error;
     return data ?? [];
@@ -131,6 +135,7 @@ async function fetchOrigins(contactIds: string[]): Promise<Map<string, ResolvedO
         ad: raw.ad_id
           ? { id: raw.ad_id, name: row.catalog_ad_name ?? null, status: row.catalog_ad_status ?? null, createdAt: row.catalog_ad_created_at ?? null }
           : null,
+        firstSeenAt: row.first_seen_at ?? null,
       });
     }
   }
@@ -191,6 +196,7 @@ export async function fetchScoreboardLeads(
       contactName: d.contact?.call_name || d.contact?.name || d.contact?.phone_number || 'Contato sem nome',
       phone: d.contact?.phone_number ?? null,
       createdAt: d.created_at ?? '',
+      firstCalledAt: origin?.firstSeenAt ?? d.created_at ?? null,
       value: d.value ?? 0,
       outcome: d.won_at ? 'won' : d.lost_at ? 'lost' : 'open',
       lostReasonCode: d.lost_reason_code,
@@ -242,6 +248,7 @@ export async function fetchScoreboardWins(
       contactName: d.contact?.call_name || d.contact?.name || d.contact?.phone_number || 'Contato sem nome',
       phone: d.contact?.phone_number ?? null,
       createdAt: d.created_at ?? '',
+      firstCalledAt: origin?.firstSeenAt ?? d.created_at ?? null,
       value: d.value ?? 0,
       outcome: 'won',
       lostReasonCode: null,

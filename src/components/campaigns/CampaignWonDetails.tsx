@@ -27,8 +27,11 @@ interface Props {
   campaignName: string;
   /** "nos últimos 30 dias" / "em setembro de 2026" */
   periodLabel: string;
-  /** Sales closed in the period (fetchCampaignWins), whenever the lead arrived. */
+  /** The sales to show; only won leads are listed. */
   leads: CampaignLead[];
+  /** closed: sales closed in the period, whenever the lead arrived (default).
+   *  cohort: sales from people who called in the period, whenever they closed. */
+  basis?: 'closed' | 'cohort';
 }
 
 interface PersonTotal {
@@ -38,7 +41,7 @@ interface PersonTotal {
   participated: number;
 }
 
-export const CampaignWonDetails: React.FC<Props> = ({ open, onOpenChange, campaignName, periodLabel, leads }) => {
+export const CampaignWonDetails: React.FC<Props> = ({ open, onOpenChange, campaignName, periodLabel, leads, basis = 'closed' }) => {
   const won = useMemo(
     () => leads.filter((l) => l.outcome === 'won').sort((a, b) => (b.wonAt ?? '').localeCompare(a.wonAt ?? '')),
     [leads],
@@ -111,7 +114,9 @@ export const CampaignWonDetails: React.FC<Props> = ({ open, onOpenChange, campai
           <SheetDescription>
             {won.length === 0
               ? `Nenhuma venda fechada por aqui ${periodLabel}.`
-              : `${won.length} ${won.length === 1 ? 'venda fechada' : 'vendas fechadas'} ${periodLabel}, ${formatCurrency(won.reduce((s, l) => s + l.value, 0))}. Conta pela data da venda, como o Faturamento por campanha.`}
+              : basis === 'cohort'
+                ? `${won.length} ${won.length === 1 ? 'venda' : 'vendas'} de quem chamou ${periodLabel}, ${formatCurrency(won.reduce((s, l) => s + l.value, 0))}. Conta quem chamou no período, mesmo que tenha fechado depois.`
+                : `${won.length} ${won.length === 1 ? 'venda fechada' : 'vendas fechadas'} ${periodLabel}, ${formatCurrency(won.reduce((s, l) => s + l.value, 0))}. Conta pela data da venda, como o Faturamento por campanha.`}
           </SheetDescription>
         </SheetHeader>
 

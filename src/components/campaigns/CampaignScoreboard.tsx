@@ -5,7 +5,7 @@ import { PERIOD_PRESETS, resolvePeriod, type Period, type PeriodPreset } from '@
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { fetchScoreboardLeads, fetchScoreboardWins, type CampaignLead } from '@/services/campaignScoreboardService';
 import { invalidateReport, loadReport } from '@/components/results/useReport';
-import { ScoreboardView } from '@/components/campaigns/ScoreboardView';
+import { ScoreboardView, type ScoreboardMode } from '@/components/campaigns/ScoreboardView';
 
 /**
  * "Qual anúncio vale a pena manter?" — loads, for the chosen period, every lead
@@ -55,6 +55,9 @@ export const CampaignScoreboard: React.FC = () => {
   const [preset, setPreset] = useState<PeriodPreset | 'all'>('all');
   const period = useMemo(() => (preset === 'all' ? ALL_TIME : resolvePeriod(preset)), [preset]);
 
+  // Lives here, not in the view: the view remounts on every period change and
+  // comparing months must keep the reading the user picked.
+  const [mode, setMode] = useState<ScoreboardMode>('contacts');
   const [lossLabels, setLossLabels] = useState<Map<string, string>>(new Map());
   const [leads, setLeads] = useState<CampaignLead[]>([]);
   const [wins, setWins] = useState<CampaignLead[]>([]);
@@ -86,6 +89,8 @@ export const CampaignScoreboard: React.FC = () => {
       period={period}
       periodText={inPeriod(period.label)}
       allTime={preset === 'all'}
+      mode={mode}
+      onModeChange={setMode}
       status={status}
       onRetry={() => void load(true)}
       periodControl={(
