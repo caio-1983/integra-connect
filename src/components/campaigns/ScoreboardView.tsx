@@ -172,11 +172,9 @@ export interface ScoreboardViewProps {
   wins: CampaignLead[];
   lossLabels: Map<string, string>;
   period: Period;
-  /** "desde o início" / "em setembro de 2026", ready to drop into a sentence. */
+  /** "em setembro de 2026" / "de 01/11/2026 a 15/11/2026", ready to drop into a sentence. */
   periodText: string;
-  /** All-time view: the cohort and the sales-date counts are the same set. */
-  allTime: boolean;
-  /** Which reading of the period; ignored over all time. */
+  /** Which reading of the period. */
   mode: ScoreboardMode;
   onModeChange: (mode: ScoreboardMode) => void;
   /** The period picker, drawn next to the title. */
@@ -186,15 +184,14 @@ export interface ScoreboardViewProps {
 }
 
 export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
-  leads, wins, lossLabels, period, periodText, allTime, mode: view, onModeChange, periodControl, status, onRetry,
+  leads, wins, lossLabels, period, periodText, mode: view, onModeChange, periodControl, status, onRetry,
 }) => {
   const [openKey, setOpenKey] = useState<string | null>(null);
   const [showAllPeople, setShowAllPeople] = useState(false);
   const [detailsFor, setDetailsFor] = useState<ScoreGroup | null>(null);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [search, setSearch] = useState('');
-  // Over all time both readings are the same set: no switch.
-  const salesView = !allTime && view === 'sales';
+  const salesView = view === 'sales';
 
   const groups = useMemo<ScoreGroup[]>(() => {
     const byKey = new Map<string, ScoreGroup>();
@@ -420,26 +417,24 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
         </div>
       ) : (
         <>
-          {!allTime && (
-            <div className="inline-flex self-start rounded-lg border border-border bg-card p-1" role="group" aria-label="O que contar no período">
-              {([
-                ['contacts', 'Quem chamou no período'],
-                ['sales', 'Vendas fechadas no período'],
-              ] as const).map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  aria-pressed={view === key}
-                  onClick={() => { onModeChange(key); setOpenKey(null); }}
-                  className={`h-8 px-3 rounded-md text-sm transition-colors ${
-                    view === key ? 'bg-primary-subtle text-primary-subtle-foreground font-semibold' : 'text-foreground hover:bg-accent'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          )}
+          <div className="inline-flex self-start rounded-lg border border-border bg-card p-1" role="group" aria-label="O que contar no período">
+            {([
+              ['sales', 'Vendas fechadas no período'],
+              ['contacts', 'Quem chamou no período'],
+            ] as const).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                aria-pressed={view === key}
+                onClick={() => { onModeChange(key); setOpenKey(null); }}
+                className={`h-8 px-3 rounded-md text-sm transition-colors ${
+                  view === key ? 'bg-primary-subtle text-primary-subtle-foreground font-semibold' : 'text-foreground hover:bg-accent'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           {(salesView ? saleGroups : groups).length === 0 ? (
             salesView ? (
               <EmptyState
@@ -628,9 +623,7 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
             ))}
 
             <p className="px-6 pt-2 pb-4 text-xs leading-relaxed text-muted-foreground max-w-3xl">
-              {allTime
-                ? 'Conta todo mundo que já chamou por anúncio e o que aconteceu com cada pessoa até hoje.'
-                : `Conta quem chamou ${periodText} e o que aconteceu até hoje. Para ver todas as vendas fechadas ${periodText}, inclusive de quem chamou antes, use "Vendas fechadas no período".`}{' '}
+              {`Conta quem chamou ${periodText} e o que aconteceu até hoje. Para ver todas as vendas fechadas ${periodText}, inclusive de quem chamou antes, use “Vendas fechadas no período”.`}{' '}
               “Não está rendendo” aparece com {MIN_LEADS} contatos ou mais, a maioria já decidida e menos de 1 venda em cada{' '}
               {Math.round(1 / GOOD_CLOSE_RATE)}. Quem chega sem anúncio entra pelas{' '}
               <Link to="/campanhas/configurar" className="text-primary hover:underline underline-offset-4">origens sem anúncio</Link>.
@@ -648,7 +641,7 @@ export const ScoreboardView: React.FC<ScoreboardViewProps> = ({
         campaignName={detailsFor?.name ?? ''}
         periodLabel={periodText}
         leads={detailsFor?.leads ?? []}
-        basis={allTime || salesView ? 'closed' : 'cohort'}
+        basis={salesView ? 'closed' : 'cohort'}
       />
     </div>
   );
